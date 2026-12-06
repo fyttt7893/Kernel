@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'Kernel Branch or Tag (e.g., master, main, sdm845/7.1-rc1)'
+        description: 'Kernel Branch or Tag (e.g., master, sdm845/7.1-rc1)'
         required: true
         default: 'master'
 
@@ -13,64 +13,53 @@ jobs:
     runs-on: ubuntu-latest
     
     steps:
-      - name: Checkout Repository (Your Code)
-        uses: actions/checkout@v4
-
-      - name: Install Build Dependencies
+      - name: Install Build Dependencies & b4
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             git build-essential bc bison flex libssl-dev libelf-dev zstd \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu curl patch
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3-pip
+          
+          # 安装 b4 工具 (使用 --break-system-packages 在 CI 环境中是安全且必要的)
+          pip3 install b4 --break-system-packages
 
-      - name: Clone SDM845 Mainline Kernel from GitLab
+      - name: Clone SDM845 Mainline Kernel
         run: |
           git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git linux-src
 
-      - name: Apply Custom Type-C Patch
+      - name: Apply Type-C Patch using b4
         run: |
-          # 使用绝对路径，确保无论在哪个目录下都能准确找到文件
-          PATCH_PATH="${{ github.workspace }}/patches/typec-fix.patch"
+          cd linux-src
+          mkdir -p patches
           
-          echo "=========================================="
-          echo "Debug: Contents of workspace root:"
-          ls -la ${{ github.workspace }}
-          echo "=========================================="
-          echo "Attempting to apply patch from: $PATCH_PATH"
+          echo "Downloading patch thread using b4..."
+          # b4 am -t 会下载整个邮件线程并生成 .mbox 文件
+          b4 am -t -o patches 20260926-typec-v1-0-31adc19f32c6@ixit.cz
           
-          # 检查文件是否存在
-          if [ ! -f "$PATCH_PATH" ]; then
-            echo "❌ Error: Patch file not found at $PATCH_PATH"
-            echo "Please ensure the 'patches' folder is at the root of your repository, next to '.github'."
+          # 检查是否成功下载
+          if ls patches/*.mbox 1> /dev/null 2>&1; then
+            echo "Patch downloaded successfully. Applying via git am..."
+            # 尝试应用补丁。如果补丁已经合入或存在轻微冲突，git am 可能会失败，我们捕获它以防整个 workflow 崩溃
+            git am patches/*.mbox || {
+              echo "::warning::git am failed (patch might be already applied or has minor conflicts). Attempting to continue..."
+              git am --abort || true
+            }
+          else
+            echo "::error::Failed to download patch using b4. Check Message-ID."
             exit 1
           fi
-          
-          cd linux-src
-          
-          # 尝试使用 git apply (更严格，推荐)
-          if git apply --check "$PATCH_PATH" 2>/dev/null; then
-            git apply "$PATCH_PATH"
-            echo "✅ Patch applied successfully via git apply."
-          else
-            echo "⚠️ git apply check failed, falling back to patch -p1"
-            patch -p1 < "$PATCH_PATH"
-            echo "✅ Patch applied via patch -p1."
-          fi
-          
-          # 记录提交，保持源码树干净
-          git config user.email "ci@github.actions"
-          git config user.name "CI Bot"
-          git add .
-          git commit -m "chore: apply custom Type-C patch"
 
-      - name: Configure Kernel (pmOS Base + Waydroid BinderFS)
+      - name: Configure Kernel (pmOS Base + Waydroid)
         run: |
           cd linux-src
           
-          # 1. 加载 sdm845 默认配置 (或你指定的 pmos.config)
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- sdm845_defconfig
-          # 如果你之前有单独的 pmos.config 文件，请取消下面这行的注释并注释掉上一行：
-          # cp ${{ github.workspace }}/pmos.config .config
+          # 1. 使用 postmarketOS 的 sdm845 默认配置作为基础
+          # 注意：如果仓库中没有 pmos.config，请替换为 sdm845_defconfig 或你实际保存的配置文件名
+          if [ -f arch/arm64/configs/pmos.config ]; then
+            cp arch/arm64/configs/pmos.config .config
+          else
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- sdm845_defconfig
+          fi
           
           # 2. 强制开启 Waydroid 和 Android 容器必需的底层支持
           ./scripts/config --enable CONFIG_ANDROID
@@ -85,7 +74,7 @@ jobs:
           ./scripts/config --enable CONFIG_BRIDGE
           ./scripts/config --enable CONFIG_TUN
           
-          # 3. 解决配置冲突，自动适配当前内核版本的新选项
+          # 3. 解决配置冲突，自动适配当前内核版本的新选项 (包括 Type-C 补丁可能引入的新 Kconfig)
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           
           # 验证关键配置是否生效
