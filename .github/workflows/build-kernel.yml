@@ -1,13 +1,12 @@
 name: Build SDM845 Mainline Kernel for Manjaro ARM
 
 on:
-  # 允许手动在网页上点击运行
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'Kernel Branch or Tag (e.g., sdm845/6.16-release)'
+        description: 'Kernel Branch or Tag (e.g., sdm845/6.16-release or sdm845/7.1-rc1)'
         required: true
-        default: 'sdm845/6.16-release'
+        default: 'sdm845/6.16-release' # 建议使用稳定的 6.16 分支，或按需改为 7.1 相关分支
 
 jobs:
   build:
@@ -17,20 +16,29 @@ jobs:
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev make zstd \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu git wget
+          sudo apt-get install -y \
+            git \
+            build-essential \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            libelf-dev \
+            zstd \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu
 
-      - name: Checkout Kernel Source
-        uses: actions/checkout@v4
-        with:
-          repository: sdm845-mainline/linux
-          ref: ${{ github.event.inputs.kernel_branch }}
-          path: kernel
+      - name: Clone SDM845 Mainline Kernel from GitLab
+        run: |
+          # 直接使用 git clone 从 GitLab 拉取代码，避开 actions/checkout 的 GitHub 默认行为
+          git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git kernel-src
+          cd kernel-src
+          echo "KERNEL_VERSION=$(make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelversion)" >> $GITHUB_ENV
 
       - name: Configure Kernel (Enable Waydroid & Binder)
         run: |
-          cd kernel
-          # 1. 使用 sdm845 的基础默认配置
+          cd kernel-src
+          # 1. 加载 sdm845 默认配置
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- sdm845_defconfig
           
           # 2. 强制开启 Waydroid 和 Android 容器必需的底层支持
@@ -46,36 +54,37 @@ jobs:
           scripts/config --enable CONFIG_BRIDGE
           scripts/config --enable CONFIG_TUN
           
-          # 3. 清理冲突并生成最终 .config
+          # 3. 解决配置冲突并生成最终 .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
       - name: Compile Kernel, Modules, and DTBs
         run: |
-          cd kernel
-          # 利用云端多核并发编译
+          cd kernel-src
+          # 使用所有可用 CPU 核心进行并行编译
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz modules dtbs
 
-      - name: Package Artifacts for Manjaro
+      - name: Package Artifacts for Manjaro ARM
         run: |
           mkdir -p output/boot/dtbs/qcom
           mkdir -p output/lib/modules
           
+          cd kernel-src
           # 复制内核镜像和设备树
-          cp kernel/arch/arm64/boot/Image.gz output/boot/vmlinuz-linux-fajita-mainline
-          cp kernel/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb output/boot/dtbs/qcom/
+          cp arch/arm64/boot/Image.gz ../output/boot/vmlinuz-linux-fajita-mainline
+          cp arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb ../output/boot/dtbs/qcom/
           
           # 安装内核模块到临时目录并移动
-          make -C kernel ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output/modules_install modules_install
-          mv output/modules_install/lib/modules/* output/lib/modules/
-          rm -rf output/modules_install
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output/modules_install modules_install
+          mv ../output/modules_install/lib/modules/* ../output/lib/modules/
+          rm -rf ../output/modules_install
           
-          # 打包成 zstd 压缩包
-          cd output
+          # 打包成 zstd 压缩格式，方便后续本地处理
+          cd ../output
           tar -I zstd -cf ../fajita-kernel-mainline-manjaro.tar.zst .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fajita-kernel-mainline-manjaro
+          name: fajita-kernel-mainline-manjaro-${{ env.KERNEL_VERSION }}
           path: fajita-kernel-mainline-manjaro.tar.zst
           retention-days: 7
