@@ -24,33 +24,32 @@ jobs:
         run: |
           git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git linux-src
 
-      - name: Apply Custom Type-C Patch (ixit.cz)
+      - name: Apply Custom Type-C Patch (Local File)
         run: |
           cd linux-src
           
-          # 1. 从 LKML (lore.kernel.org) 下载 Raw 格式的补丁
-          PATCH_URL="https://lore.kernel.org/all/20260926-typec-v1-0-31adc19f32c6@ixit.cz/raw"
-          echo "Downloading patch from: $PATCH_URL"
-          curl -sL "$PATCH_URL" -o typec-fix.patch
+          echo "Applying local patch: patches/typec-fix.patch"
           
-          # 2. 验证补丁文件是否有效（查看前几行）
-          echo "--- Patch Header ---"
-          head -n 5 typec-fix.patch
-          
-          # 3. 应用补丁 (优先使用 git apply，失败则回退到 patch -p1)
-          if git apply --check typec-fix.patch 2>/dev/null; then
-            git apply typec-fix.patch
-            echo "Patch applied successfully via git apply."
-          else
-            patch -p1 < typec-fix.patch
-            echo "Patch applied via patch -p1."
+          # 检查文件是否存在
+          if [ ! -f "../patches/typec-fix.patch" ]; then
+            echo "Error: Patch file not found!"
+            exit 1
           fi
           
-          # 4. 将补丁提交到本地 Git 树（保持源码树干净，方便后续排查）
+          # 直接应用补丁
+          if git apply --check ../patches/typec-fix.patch 2>/dev/null; then
+            git apply ../patches/typec-fix.patch
+            echo "Patch applied successfully via git apply."
+          else
+            echo "git apply failed, falling back to patch -p1"
+            patch -p1 < ../patches/typec-fix.patch
+          fi
+          
+          # 记录提交
           git config user.email "ci@github.actions"
           git config user.name "CI Bot"
           git add .
-          git commit -m "Apply Type-C patch: 20260926-typec-v1-0-31adc19f32c6@ixit.cz"
+          git commit -m "Apply Type-C patch from local file"
 
       - name: Configure Kernel (pmOS Base + Waydroid BinderFS)
         run: |
