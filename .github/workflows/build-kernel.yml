@@ -13,6 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     
     steps:
+      - name: Checkout Repository (Your Code)
+        uses: actions/checkout@v4
+
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
@@ -24,41 +27,52 @@ jobs:
         run: |
           git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git linux-src
 
-      - name: Apply Custom Type-C Patch (Local File)
+      - name: Apply Custom Type-C Patch
         run: |
-          cd linux-src
+          # 使用绝对路径，确保无论在哪个目录下都能准确找到文件
+          PATCH_PATH="${{ github.workspace }}/patches/typec-fix.patch"
           
-          echo "Applying local patch: patches/typec-fix.patch"
+          echo "=========================================="
+          echo "Debug: Contents of workspace root:"
+          ls -la ${{ github.workspace }}
+          echo "=========================================="
+          echo "Attempting to apply patch from: $PATCH_PATH"
           
           # 检查文件是否存在
-          if [ ! -f "../patches/typec-fix.patch" ]; then
-            echo "Error: Patch file not found!"
+          if [ ! -f "$PATCH_PATH" ]; then
+            echo "❌ Error: Patch file not found at $PATCH_PATH"
+            echo "Please ensure the 'patches' folder is at the root of your repository, next to '.github'."
             exit 1
           fi
           
-          # 直接应用补丁
-          if git apply --check ../patches/typec-fix.patch 2>/dev/null; then
-            git apply ../patches/typec-fix.patch
-            echo "Patch applied successfully via git apply."
+          cd linux-src
+          
+          # 尝试使用 git apply (更严格，推荐)
+          if git apply --check "$PATCH_PATH" 2>/dev/null; then
+            git apply "$PATCH_PATH"
+            echo "✅ Patch applied successfully via git apply."
           else
-            echo "git apply failed, falling back to patch -p1"
-            patch -p1 < ../patches/typec-fix.patch
+            echo "⚠️ git apply check failed, falling back to patch -p1"
+            patch -p1 < "$PATCH_PATH"
+            echo "✅ Patch applied via patch -p1."
           fi
           
-          # 记录提交
+          # 记录提交，保持源码树干净
           git config user.email "ci@github.actions"
           git config user.name "CI Bot"
           git add .
-          git commit -m "Apply Type-C patch from local file"
+          git commit -m "chore: apply custom Type-C patch"
 
       - name: Configure Kernel (pmOS Base + Waydroid BinderFS)
         run: |
           cd linux-src
           
-          # 加载 pmOS 基础配置
-          cp arch/arm64/configs/pmos.config .config
+          # 1. 加载 sdm845 默认配置 (或你指定的 pmos.config)
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- sdm845_defconfig
+          # 如果你之前有单独的 pmos.config 文件，请取消下面这行的注释并注释掉上一行：
+          # cp ${{ github.workspace }}/pmos.config .config
           
-          # 强制开启 Waydroid 和 Android 容器必需的底层支持
+          # 2. 强制开启 Waydroid 和 Android 容器必需的底层支持
           ./scripts/config --enable CONFIG_ANDROID
           ./scripts/config --enable CONFIG_ANDROID_BINDER_IPC
           ./scripts/config --enable CONFIG_ANDROID_BINDERFS
@@ -71,17 +85,17 @@ jobs:
           ./scripts/config --enable CONFIG_BRIDGE
           ./scripts/config --enable CONFIG_TUN
           
-          # ⚠️ 关键：Type-C 补丁可能会引入新的配置选项（如 UCSI, DP AUX 等）
-          # olddefconfig 会自动用默认值启用这些新选项
+          # 3. 解决配置冲突，自动适配当前内核版本的新选项
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           
-          # 验证关键配置
-          echo "=== Verifying Configs ==="
-          grep -E "CONFIG_ANDROID_BINDER|CONFIG_TYPEC|CONFIG_DRM_DP" .config || true
+          # 验证关键配置是否生效
+          echo "=== Verifying Waydroid Configs ==="
+          grep -E "CONFIG_ANDROID_BINDER|CONFIG_ASHMEM" .config || true
 
       - name: Compile Kernel, Modules, and DTBs
         run: |
           cd linux-src
+          # 使用所有可用 CPU 核心进行并行编译
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz modules dtbs
 
       - name: Package Artifacts for Manjaro Rootfs
@@ -90,13 +104,16 @@ jobs:
           mkdir -p output/lib/modules
           
           cd linux-src
+          # 复制内核镜像和设备树
           cp arch/arm64/boot/Image.gz ../output/boot/vmlinuz-linux-fajita-mainline
           cp arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb ../output/boot/dtbs/qcom/
           
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output modules_install
+          # 安装内核模块到临时目录并移动
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output/modules_install modules_install
           mv ../output/modules_install/lib/modules/* ../output/lib/modules/
           rm -rf ../output/modules_install
           
+          # 打包成 zstd 压缩格式，方便本地提取
           cd ../output
           tar -I zstd -cf ../fajita-kernel-mainline-manjaro.tar.zst .
 
