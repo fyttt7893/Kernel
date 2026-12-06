@@ -1,0 +1,81 @@
+name: Build SDM845 Mainline Kernel for Manjaro ARM
+
+on:
+  # 允许手动在网页上点击运行
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Kernel Branch or Tag (e.g., sdm845/6.16-release)'
+        required: true
+        default: 'sdm845/6.16-release'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev make zstd \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu git wget
+
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          repository: sdm845-mainline/linux
+          ref: ${{ github.event.inputs.kernel_branch }}
+          path: kernel
+
+      - name: Configure Kernel (Enable Waydroid & Binder)
+        run: |
+          cd kernel
+          # 1. 使用 sdm845 的基础默认配置
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- sdm845_defconfig
+          
+          # 2. 强制开启 Waydroid 和 Android 容器必需的底层支持
+          scripts/config --enable CONFIG_ANDROID
+          scripts/config --enable CONFIG_ANDROID_BINDER_IPC
+          scripts/config --enable CONFIG_ANDROID_BINDERFS
+          scripts/config --enable CONFIG_ASHMEM
+          scripts/config --enable CONFIG_OVERLAY_FS
+          scripts/config --enable CONFIG_FUSE_FS
+          scripts/config --enable CONFIG_SQUASHFS
+          scripts/config --enable CONFIG_VETH
+          scripts/config --enable CONFIG_MACVLAN
+          scripts/config --enable CONFIG_BRIDGE
+          scripts/config --enable CONFIG_TUN
+          
+          # 3. 清理冲突并生成最终 .config
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+      - name: Compile Kernel, Modules, and DTBs
+        run: |
+          cd kernel
+          # 利用云端多核并发编译
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz modules dtbs
+
+      - name: Package Artifacts for Manjaro
+        run: |
+          mkdir -p output/boot/dtbs/qcom
+          mkdir -p output/lib/modules
+          
+          # 复制内核镜像和设备树
+          cp kernel/arch/arm64/boot/Image.gz output/boot/vmlinuz-linux-fajita-mainline
+          cp kernel/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb output/boot/dtbs/qcom/
+          
+          # 安装内核模块到临时目录并移动
+          make -C kernel ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output/modules_install modules_install
+          mv output/modules_install/lib/modules/* output/lib/modules/
+          rm -rf output/modules_install
+          
+          # 打包成 zstd 压缩包
+          cd output
+          tar -I zstd -cf ../fajita-kernel-mainline-manjaro.tar.zst .
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fajita-kernel-mainline-manjaro
+          path: fajita-kernel-mainline-manjaro.tar.zst
+          retention-days: 7
