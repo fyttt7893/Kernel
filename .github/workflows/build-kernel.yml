@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'Kernel Branch or Tag (e.g., sdm845/6.16-release or sdm845/7.1-rc1)'
+        description: 'Kernel Branch or Tag (e.g., master, main, sdm845/7.1-rc1)'
         required: true
-        default: 'sdm845/6.16-release' # 建议使用稳定的 6.16 分支，或按需改为 7.1 相关分支
+        default: 'master'
 
 jobs:
   build:
@@ -17,74 +17,93 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            git \
-            build-essential \
-            bc \
-            bison \
-            flex \
-            libssl-dev \
-            libelf-dev \
-            zstd \
-            gcc-aarch64-linux-gnu \
-            binutils-aarch64-linux-gnu
+            git build-essential bc bison flex libssl-dev libelf-dev zstd \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu curl patch
 
       - name: Clone SDM845 Mainline Kernel from GitLab
         run: |
-          # 直接使用 git clone 从 GitLab 拉取代码，避开 actions/checkout 的 GitHub 默认行为
-          git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git kernel-src
-          cd kernel-src
-          echo "KERNEL_VERSION=$(make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelversion)" >> $GITHUB_ENV
+          git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git linux-src
 
-      - name: Configure Kernel (Enable Waydroid & Binder)
+      - name: Apply Custom Type-C Patch (ixit.cz)
         run: |
-          cd kernel-src
-          # 1. 加载 sdm845 默认配置
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- sdm845_defconfig
+          cd linux-src
           
-          # 2. 强制开启 Waydroid 和 Android 容器必需的底层支持
-          scripts/config --enable CONFIG_ANDROID
-          scripts/config --enable CONFIG_ANDROID_BINDER_IPC
-          scripts/config --enable CONFIG_ANDROID_BINDERFS
-          scripts/config --enable CONFIG_ASHMEM
-          scripts/config --enable CONFIG_OVERLAY_FS
-          scripts/config --enable CONFIG_FUSE_FS
-          scripts/config --enable CONFIG_SQUASHFS
-          scripts/config --enable CONFIG_VETH
-          scripts/config --enable CONFIG_MACVLAN
-          scripts/config --enable CONFIG_BRIDGE
-          scripts/config --enable CONFIG_TUN
+          # 1. 从 LKML (lore.kernel.org) 下载 Raw 格式的补丁
+          PATCH_URL="https://lore.kernel.org/all/20260926-typec-v1-0-31adc19f32c6@ixit.cz/raw"
+          echo "Downloading patch from: $PATCH_URL"
+          curl -sL "$PATCH_URL" -o typec-fix.patch
           
-          # 3. 解决配置冲突并生成最终 .config
+          # 2. 验证补丁文件是否有效（查看前几行）
+          echo "--- Patch Header ---"
+          head -n 5 typec-fix.patch
+          
+          # 3. 应用补丁 (优先使用 git apply，失败则回退到 patch -p1)
+          if git apply --check typec-fix.patch 2>/dev/null; then
+            git apply typec-fix.patch
+            echo "Patch applied successfully via git apply."
+          else
+            patch -p1 < typec-fix.patch
+            echo "Patch applied via patch -p1."
+          fi
+          
+          # 4. 将补丁提交到本地 Git 树（保持源码树干净，方便后续排查）
+          git config user.email "ci@github.actions"
+          git config user.name "CI Bot"
+          git add .
+          git commit -m "Apply Type-C patch: 20260926-typec-v1-0-31adc19f32c6@ixit.cz"
+
+      - name: Configure Kernel (pmOS Base + Waydroid BinderFS)
+        run: |
+          cd linux-src
+          
+          # 加载 pmOS 基础配置
+          cp arch/arm64/configs/pmos.config .config
+          
+          # 强制开启 Waydroid 和 Android 容器必需的底层支持
+          ./scripts/config --enable CONFIG_ANDROID
+          ./scripts/config --enable CONFIG_ANDROID_BINDER_IPC
+          ./scripts/config --enable CONFIG_ANDROID_BINDERFS
+          ./scripts/config --enable CONFIG_ASHMEM
+          ./scripts/config --enable CONFIG_OVERLAY_FS
+          ./scripts/config --enable CONFIG_FUSE_FS
+          ./scripts/config --enable CONFIG_SQUASHFS
+          ./scripts/config --enable CONFIG_VETH
+          ./scripts/config --enable CONFIG_MACVLAN
+          ./scripts/config --enable CONFIG_BRIDGE
+          ./scripts/config --enable CONFIG_TUN
+          
+          # ⚠️ 关键：Type-C 补丁可能会引入新的配置选项（如 UCSI, DP AUX 等）
+          # olddefconfig 会自动用默认值启用这些新选项
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          
+          # 验证关键配置
+          echo "=== Verifying Configs ==="
+          grep -E "CONFIG_ANDROID_BINDER|CONFIG_TYPEC|CONFIG_DRM_DP" .config || true
 
       - name: Compile Kernel, Modules, and DTBs
         run: |
-          cd kernel-src
-          # 使用所有可用 CPU 核心进行并行编译
+          cd linux-src
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz modules dtbs
 
-      - name: Package Artifacts for Manjaro ARM
+      - name: Package Artifacts for Manjaro Rootfs
         run: |
           mkdir -p output/boot/dtbs/qcom
           mkdir -p output/lib/modules
           
-          cd kernel-src
-          # 复制内核镜像和设备树
+          cd linux-src
           cp arch/arm64/boot/Image.gz ../output/boot/vmlinuz-linux-fajita-mainline
           cp arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb ../output/boot/dtbs/qcom/
           
-          # 安装内核模块到临时目录并移动
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output/modules_install modules_install
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output modules_install
           mv ../output/modules_install/lib/modules/* ../output/lib/modules/
           rm -rf ../output/modules_install
           
-          # 打包成 zstd 压缩格式，方便后续本地处理
           cd ../output
           tar -I zstd -cf ../fajita-kernel-mainline-manjaro.tar.zst .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fajita-kernel-mainline-manjaro-${{ env.KERNEL_VERSION }}
+          name: fajita-kernel-mainline-manjaro
           path: fajita-kernel-mainline-manjaro.tar.zst
           retention-days: 7
