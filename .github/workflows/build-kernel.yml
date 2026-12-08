@@ -1,4 +1,4 @@
-name: Build SDM845 Mainline Kernel for Manjaro ARM (Final)
+name: Build SDM845 Mainline Kernel for Manjaro ARM (Brute Force)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: true
         default: 'master'
       kernel_suffix:
-        description: 'Custom Kernel Suffix (for Manjaro naming)'
+        description: 'Custom Kernel Suffix'
         required: true
         default: 'fajita-mainline-waydroid'
 
@@ -26,25 +26,19 @@ jobs:
 
       - name: Clone SDM845 Mainline Kernel from GitLab
         run: |
-          # 直接从 GitLab 克隆，避开 GitHub 404
           git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git linux-src
 
-      - name: Configure Kernel (pmOS Base + Waydroid Injection)
+      - name: Configure Kernel (Base + pmOS Fragment + Waydroid)
         run: |
           cd linux-src
           
-          # 1. 使用内核仓库中官方提供的 pmos.config 作为基础
-          # (这是 postmarketOS 社区为 SDM845 深度调优的配置，包含所有必需的硬件驱动)
-          if [ -f arch/arm64/configs/pmos.config ]; then
-            cp arch/arm64/configs/pmos.config .config
-            echo "✅ Found and applied pmos.config"
-          else
-            echo "❌ Error: pmos.config not found in arch/arm64/configs/"
-            exit 1
-          fi
+          # 1. 【关键修复】先生成标准的 ARM64 基础配置 (包含 CONFIG_ARM64=y, CONFIG_ARCH_QCOM=y)
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           
-          # 2. 强制注入 Waydroid 和 Android 容器必需的底层支持
-          # (覆盖 pmos.config 中可能默认关闭的 BINDERFS)
+          # 2. 【关键修复】将 pmos.config 作为“片段”合并进去，而不是直接覆盖！
+          ./scripts/kconfig/merge_config.sh -m .config arch/arm64/configs/pmos.config
+          
+          # 3. 强制注入 Waydroid 和 Android 容器必需的底层支持
           ./scripts/config --enable CONFIG_ANDROID
           ./scripts/config --enable CONFIG_ANDROID_BINDER_IPC
           ./scripts/config --enable CONFIG_ANDROID_BINDERFS
@@ -57,45 +51,46 @@ jobs:
           ./scripts/config --enable CONFIG_BRIDGE
           ./scripts/config --enable CONFIG_TUN
           
-          # 3. 解决配置依赖冲突，生成最终 .config
+          # 4. 解决依赖冲突，生成最终 .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           
-          # 验证关键配置
-          echo "=== Verifying Waydroid Configs ==="
-          grep -E "CONFIG_ANDROID_BINDER|CONFIG_ASHMEM" .config || true
+          # 验证高通平台是否开启 (如果这里是 n，dtb 绝对编不出来)
+          echo "=== Verifying QCOM Support ==="
+          grep "CONFIG_ARCH_QCOM=" .config || true
 
       - name: Compile Kernel, Modules, and DTBs
         run: |
           cd linux-src
-          # 利用云端多核并发编译 (pmos.config 已开启 zstd 模块压缩)
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz modules dtbs
 
-      - name: Package Artifacts for Manjaro Rootfs
+      - name: Package ALL Artifacts (Brute Force & ZSTD Max Compression)
         run: |
-          mkdir -p output/boot/dtbs/qcom
-          mkdir -p output/lib/modules
-          
           cd linux-src
-          # 1. 复制内核镜像 (重命名为 Arch/Manjaro 标准命名风格)
-          cp arch/arm64/boot/Image.gz ../output/boot/vmlinuz-linux-${{ github.event.inputs.kernel_suffix }}
           
-          # 2. 复制 OnePlus 6T (fajita) 专属设备树
-          cp arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb ../output/boot/dtbs/qcom/
+          # 1. 创建打包根目录
+          mkdir -p ../pkg-root/boot/dtbs/qcom
           
-          # 3. 安装内核模块到打包目录
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output modules_install
+          # 2. 暴力复制内核镜像 (重命名为 Arch/Manjaro 标准风格)
+          cp arch/arm64/boot/Image.gz ../pkg-root/boot/vmlinuz-linux-${{ github.event.inputs.kernel_suffix }}
           
-          # 4. 清理不需要的源码软链接 (符合 pacman 规范并减小体积)
-          rm -f ../output/lib/modules/*/build
-          rm -f ../output/lib/modules/*/source
+          # 3. 暴力复制所有 qcom 的 dtb (不挑文件名，全扔进去，Manjaro 的 UEFI 会自己找)
+          cp arch/arm64/boot/dts/qcom/*.dtb ../pkg-root/boot/dtbs/qcom/ || true
           
-          # 5. 打包为 zstd 压缩格式
-          cd ../output
-          tar -I zstd -cf ../fajita-kernel-${{ github.event.inputs.kernel_suffix }}.tar.zst .
+          # 4. 安装所有内核模块到打包目录 (包含 modules.dep 等关键元数据)
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../pkg-root modules_install
+          
+          # 5. 清理不需要的源码软链接 (符合 pacman 规范并减小体积)
+          rm -f ../pkg-root/lib/modules/*/build
+          rm -f ../pkg-root/lib/modules/*/source
+          
+          # 6. 【暴力 ZSTD 多线程极限压缩】
+          # -T0 表示使用所有 CPU 核心，-19 表示最高压缩率
+          cd ../pkg-root
+          tar -I 'zstd -T0 -19' -cf ../fajita-kernel-${{ github.event.inputs.kernel_suffix }}-bruteforce.tar.zst .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fajita-kernel-${{ github.event.inputs.kernel_suffix }}
-          path: fajita-kernel-${{ github.event.inputs.kernel_suffix }}.tar.zst
+          name: fajita-kernel-${{ github.event.inputs.kernel_suffix }}-bruteforce
+          path: fajita-kernel-${{ github.event.inputs.kernel_suffix }}-bruteforce.tar.zst
           retention-days: 7
