@@ -1,14 +1,14 @@
-name: Build SDM845 Mainline Kernel for Manjaro ARM
+name: Build SDM845 Mainline Kernel for Manjaro ARM (Final)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_branch:
-        description: 'Kernel Branch or Tag (e.g., master, sdm845/7.1-rc1)'
+        description: 'Kernel Branch (e.g., master, main)'
         required: true
         default: 'master'
-      custom_kernel_name:
-        description: 'Custom kernel package name suffix'
+      kernel_suffix:
+        description: 'Custom Kernel Suffix (for Manjaro naming)'
         required: true
         default: 'fajita-mainline-waydroid'
 
@@ -24,18 +24,27 @@ jobs:
             git build-essential bc bison flex libssl-dev libelf-dev zstd \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Checkout Kernel Source
+      - name: Clone SDM845 Mainline Kernel from GitLab
         run: |
-          git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git kernel-src
+          # 直接从 GitLab 克隆，避开 GitHub 404
+          git clone --depth 1 --branch ${{ github.event.inputs.kernel_branch }} https://gitlab.com/sdm845-mainline/linux.git linux-src
 
-      - name: Configure Kernel (Enable Waydroid Support)
+      - name: Configure Kernel (pmOS Base + Waydroid Injection)
         run: |
-          cd kernel-src
+          cd linux-src
           
-          # 1. 使用 sdm845 默认配置作为基础
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- sdm845_defconfig
+          # 1. 使用内核仓库中官方提供的 pmos.config 作为基础
+          # (这是 postmarketOS 社区为 SDM845 深度调优的配置，包含所有必需的硬件驱动)
+          if [ -f arch/arm64/configs/pmos.config ]; then
+            cp arch/arm64/configs/pmos.config .config
+            echo "✅ Found and applied pmos.config"
+          else
+            echo "❌ Error: pmos.config not found in arch/arm64/configs/"
+            exit 1
+          fi
           
-          # 2. 强制开启 Waydroid 和 Android 容器必需的底层支持
+          # 2. 强制注入 Waydroid 和 Android 容器必需的底层支持
+          # (覆盖 pmos.config 中可能默认关闭的 BINDERFS)
           ./scripts/config --enable CONFIG_ANDROID
           ./scripts/config --enable CONFIG_ANDROID_BINDER_IPC
           ./scripts/config --enable CONFIG_ANDROID_BINDERFS
@@ -51,44 +60,42 @@ jobs:
           # 3. 解决配置依赖冲突，生成最终 .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           
-          # 验证关键配置是否生效
+          # 验证关键配置
           echo "=== Verifying Waydroid Configs ==="
           grep -E "CONFIG_ANDROID_BINDER|CONFIG_ASHMEM" .config || true
 
       - name: Compile Kernel, Modules, and DTBs
         run: |
-          cd kernel-src
-          # 使用所有可用 CPU 核心进行并行编译
+          cd linux-src
+          # 利用云端多核并发编译 (pmos.config 已开启 zstd 模块压缩)
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz modules dtbs
 
-      - name: Package Artifacts for Manjaro/Arch
+      - name: Package Artifacts for Manjaro Rootfs
         run: |
-          cd kernel-src
+          mkdir -p output/boot/dtbs/qcom
+          mkdir -p output/lib/modules
           
-          # 创建符合 Arch Linux 规范的临时打包目录
-          mkdir -p ../pkg/boot/dtbs/qcom
-          mkdir -p ../pkg/usr/lib/modules
+          cd linux-src
+          # 1. 复制内核镜像 (重命名为 Arch/Manjaro 标准命名风格)
+          cp arch/arm64/boot/Image.gz ../output/boot/vmlinuz-linux-${{ github.event.inputs.kernel_suffix }}
           
-          # 1. 复制内核镜像 (重命名为标准 Arch 命名风格)
-          cp arch/arm64/boot/Image.gz ../pkg/boot/vmlinuz-linux-${{ github.event.inputs.custom_kernel_name }}
-          
-          # 2. 复制 OnePlus 6T 专属设备树
-          cp arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb ../pkg/boot/dtbs/qcom/
+          # 2. 复制 OnePlus 6T (fajita) 专属设备树
+          cp arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dtb ../output/boot/dtbs/qcom/
           
           # 3. 安装内核模块到打包目录
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../pkg modules_install
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../output modules_install
           
-          # 4. 清理不需要的源码符号链接 (符合 pacman 规范并减小体积)
-          rm -f ../pkg/usr/lib/modules/*/build
-          rm -f ../pkg/usr/lib/modules/*/source
+          # 4. 清理不需要的源码软链接 (符合 pacman 规范并减小体积)
+          rm -f ../output/lib/modules/*/build
+          rm -f ../output/lib/modules/*/source
           
           # 5. 打包为 zstd 压缩格式
-          cd ../pkg
-          tar -I zstd -cf ../fajita-kernel-${{ github.event.inputs.custom_kernel_name }}.tar.zst .
+          cd ../output
+          tar -I zstd -cf ../fajita-kernel-${{ github.event.inputs.kernel_suffix }}.tar.zst .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fajita-kernel-${{ github.event.inputs.custom_kernel_name }}
-          path: fajita-kernel-${{ github.event.inputs.custom_kernel_name }}.tar.zst
+          name: fajita-kernel-${{ github.event.inputs.kernel_suffix }}
+          path: fajita-kernel-${{ github.event.inputs.kernel_suffix }}.tar.zst
           retention-days: 7
